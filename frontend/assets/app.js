@@ -1,6 +1,7 @@
 const app = document.querySelector("#app");
 const accessKey = "snip_access";
 const setupKey = "snip_password_setup";
+const workspaceKey = "snip_workspace";
 const roleNames = { admin: "Admin", coordinator: "Coordinator", member: "Member", viewer: "Viewer" };
 
 function escapeHtml(value) {
@@ -9,8 +10,8 @@ function escapeHtml(value) {
   })[character]);
 }
 
-async function api(path, { method = "GET", body, token = sessionStorage.getItem(accessKey), image = false } = {}) {
-  const headers = { Accept: image ? "image/png" : "application/json" };
+async function api(path, { method = "GET", body, token = sessionStorage.getItem(accessKey), image = false, download = false } = {}) {
+  const headers = { Accept: image ? "image/png" : download ? "*/*" : "application/json" };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body && !(body instanceof URLSearchParams)) {
     headers["Content-Type"] = "application/json";
@@ -19,7 +20,7 @@ async function api(path, { method = "GET", body, token = sessionStorage.getItem(
 
   const response = await fetch(path, { method, headers, body });
   if (response.status === 204) return;
-  if (image && response.ok) return response.blob();
+  if ((image || download) && response.ok) return response.blob();
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -70,6 +71,38 @@ function bindForm(id, submit) {
 function saveSession(token) {
   sessionStorage.removeItem(setupKey);
   sessionStorage.setItem(accessKey, token.access_token);
+}
+
+function linksPage(user, workspaceId, linkId) {
+  const params = new URLSearchParams();
+  if (workspaceId) params.set("workspace", workspaceId);
+  if (linkId) params.set("link", linkId);
+  const path = user.role === "admin" ? "/admin/links" : "/links/dashboard";
+  return `${path}${params.size ? `?${params}` : ""}`;
+}
+
+function canManageLink(user, link) {
+  return user.role === "admin" || user.role === "coordinator" || (user.role === "member" && link.created_by === user.id);
+}
+
+function workspaceSelection(workspaces) {
+  const requested = new URLSearchParams(location.search).get("workspace") || sessionStorage.getItem(workspaceKey);
+  return workspaces.some(workspace => String(workspace.id) === requested) ? requested : String(workspaces[0]?.id || "");
+}
+
+function downloadCsv(filename, headings, rows) {
+  const cell = value => {
+    const text = String(value ?? "");
+    const safe = /^\s*[=+@-]|^[\t\r]/.test(text) ? `'${text}` : text;
+    return `"${safe.replaceAll('"', '""')}"`;
+  };
+  const csv = [headings, ...rows].map(row => row.map(cell).join(",")).join("\r\n");
+  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 async function startGoogle(path, method = "GET") {
@@ -304,13 +337,13 @@ async function googleCallbackScreen() {
   authScreen("Google sign in", '<h1>Connecting to Snip</h1><p class="intro" role="status">Finishing Google sign-in…</p>');
   try {
     saveSession(await api(`/auth/callback${query}`, { token: null }));
-    location.replace("/home");
+    location.replace(linking ? "/account" : "/home");
   } catch (error) {
     authScreen("Google sign-in failed", `
       <h1>Google sign-in couldn’t finish</h1>
       <p class="intro">${escapeHtml(error.message)}</p>
       ${linking ? "" : '<p class="subtle">If this is your first time using Google, sign in with your work account and link Google from Home.</p>'}
-      <a class="button primary full" href="${linking ? "/home" : "/sign-in"}">${linking ? "Back to Home" : "Back to sign in"}</a>`);
+      <a class="button primary full" href="${linking ? "/account" : "/sign-in"}">${linking ? "Back to account" : "Back to sign in"}</a>`);
   }
 }
 
@@ -318,18 +351,24 @@ function workspaceScreen(account, title, content) {
   const { user, workspace_name } = account;
   const admin = user.role === "admin";
   const home = admin ? "/admin" : "/home";
+  const pages = admin
+    ? [["Users", "/admin"], ["Workspaces", "/admin/workspaces"], ["Links", "/admin/links"]]
+    : user.role === "viewer"
+      ? [["Shared with me", "/shared-links/dashboard"]]
+      : [["Workspaces", "/workspaces/dashboard"], ["Links", "/links/dashboard"]];
+  if (user.role === "coordinator") pages.push(["People", "/people"]);
+  if (user.role !== "viewer") pages.push(["Trash", "/trash"]);
+  pages.push(["Reports", "/reports/dashboard"], ["Notifications", "/notifications/dashboard"]);
+  if (admin) pages.push(["Email log", "/admin/email-log"]);
+  pages.push(["Account", "/account"]);
   document.title = `${title} · Snip`;
   app.innerHTML = `
     <div class="workspace ${admin ? "admin-workspace" : ""}">
       <aside class="sidebar">
         <header>${brand(home)}${admin ? '<span class="brand-label">Admin console</span>' : ""}</header>
-        <div class="workspace-name"><span class="workspace-avatar" aria-hidden="true">${escapeHtml(workspace_name.slice(0, 1).toUpperCase())}</span><strong>${escapeHtml(workspace_name)}</strong></div>
+        <div class="workspace-name"><span class="workspace-avatar" aria-hidden="true">${escapeHtml(workspace_name.slice(0, 1).toUpperCase())}</span><div><strong>${escapeHtml(workspace_name)}</strong><small>@${escapeHtml(account.domain)}</small></div></div>
         <nav aria-label="Workspace">
-          <a href="${home}" ${title === (admin ? "Users" : "Home") ? 'aria-current="page"' : ""}>${admin ? "Users" : "Home"}</a>
-          ${admin ? `<a href="/admin/links" ${title === "Links" ? 'aria-current="page"' : ""}>Links</a>` : ""}
-          ${admin ? `<a href="/admin/workspaces" ${title === "Workspaces" ? 'aria-current="page"' : ""}>Workspaces</a>` : ""}
-          ${["coordinator", "member"].includes(user.role) ? '<a href="/home#workspace-browser">Workspaces</a>' : ""}
-          ${user.role === "coordinator" ? `<a href="/team/add-user" ${title === "Add user" ? 'aria-current="page"' : ""}>Add user</a>` : ""}
+          ${pages.map(([label, href]) => `<a href="${href}" ${title === label || (title === "Add user" && label === "People") || (title === "Link details" && label === "Links") ? 'aria-current="page"' : ""}>${label}${label === "Notifications" ? '<span id="nav-unread" class="nav-unread" hidden></span>' : ""}</a>`).join("")}
         </nav>
         <footer class="sidebar-footer">
           <div><strong>${escapeHtml(user.name)}</strong><span>${roleNames[user.role]}</span></div>
@@ -341,59 +380,85 @@ function workspaceScreen(account, title, content) {
   document.getElementById("sign-out").addEventListener("click", () => {
     sessionStorage.removeItem(accessKey);
     sessionStorage.removeItem(setupKey);
+    sessionStorage.removeItem(workspaceKey);
     location.replace(admin ? "/admin/sign-in" : "/sign-in");
   });
+  if (title !== "Notifications") {
+    const unread = document.getElementById("nav-unread");
+    api("/notifications").then(data => updateUnread(data.unread_count, unread)).catch(() => {});
+  }
 }
 
-function homeScreen(account) {
+function updateUnread(count, badge = document.getElementById("nav-unread")) {
+  if (!badge) return;
+  badge.hidden = !count;
+  badge.textContent = count > 99 ? "99+" : count;
+}
+
+function accountScreen(account) {
   const { user, workspace_name, google_linked } = account;
-  const canBrowseWorkspaces = ["coordinator", "member"].includes(user.role);
-  workspaceScreen(account, "Home", `
+  workspaceScreen(account, "Account", `
     <header class="page-head"><div>
       <p class="page-context">${escapeHtml(workspace_name)}</p>
-      <h1>Welcome, ${escapeHtml(user.name.split(" ")[0])}</h1>
-      <p class="intro">You’re signed in as a ${roleNames[user.role].toLowerCase()}.</p>
-    </div>${user.role === "coordinator" ? '<a class="button primary" href="/team/add-user">+ Add user</a>' : ""}</header>
-    ${canBrowseWorkspaces ? workspaceBrowser(account) : ""}
+      <h1>Your account</h1>
+    </div></header>
     <div class="home-grid">
       <section class="card home-card">
-        <h2>Your account</h2>
-        <dl><div><dt>Work email</dt><dd>${escapeHtml(user.email)}</dd></div><div><dt>Role</dt><dd>${roleNames[user.role]}</dd></div></dl>
+        <h2>${escapeHtml(user.name)}</h2>
+        <dl><div><dt>Work email</dt><dd>${escapeHtml(user.email)}</dd></div><div><dt>Role</dt><dd>${roleNames[user.role]}</dd></div><div><dt>Employee ID</dt><dd>${user.id}</dd></div></dl>
       </section>
-      <section class="card home-card">
+      ${user.role === "admin" ? "" : `<section class="card home-card">
         <h2>Google sign-in</h2>
         ${google_linked
           ? '<p><span class="badge active">Connected</span></p><p class="subtle">You can sign in to Snip with your linked Google account.</p>'
           : '<p class="subtle">Link the Google account that uses your work email.</p><button class="button google" id="google" type="button"><img src="/assets/google-g.png" alt="">Link Google account</button><p id="google-error" class="form-error" role="alert"></p>'}
-      </section>
+      </section>`}
     </div>`);
-  if (!google_linked) bindGoogle("/auth/google/link", "POST");
-  if (canBrowseWorkspaces) setupWorkspaceLinks(user, document.getElementById("browse-workspace"));
+  if (user.role !== "admin" && !google_linked) bindGoogle("/auth/google/link", "POST");
 }
 
-function workspaceBrowser(account) {
-  const admin = account.user.role === "admin";
-  const coordinator = account.user.role === "coordinator";
-  const canCreate = admin || coordinator;
-  return `
-    <section id="workspace-browser" class="workspace-browser" aria-labelledby="workspace-browser-title">
-      <header class="page-head">
-        ${admin ? `<div><p class="page-context">${escapeHtml(account.workspace_name)}</p><h1 id="workspace-browser-title">Workspaces</h1></div>`
-          : '<h2 id="workspace-browser-title">Workspaces</h2>'}
-        ${canCreate ? '<button id="create-workspace-button" class="button primary" type="button" disabled>Create workspace</button>' : ""}
-      </header>
-      <div class="workspace-selection">
-        <div class="workspace-picker">
-          <label for="browse-workspace">Workspace</label>
-          <select id="browse-workspace" class="workspace-select" disabled><option value="">Loading workspaces…</option></select>
-        </div>
-        ${coordinator ? '<button id="add-workspace-member-button" class="button secondary" type="button" hidden>Add member</button>' : ""}
-      </div>
-      <p id="link-status" class="subtle field-note" role="status"></p>
-      ${linkTable()}
+async function sharedLinksScreen(account) {
+  workspaceScreen(account, "Shared with me", `
+    <header class="page-head"><div><h1>Shared with me</h1><p class="intro">Links you have access to, with their click counts and expiration dates.</p></div></header>
+    <section class="card">
+      <div class="table-controls"><input id="shared-search" type="search" placeholder="Search shared links" aria-label="Search shared links"><button id="export-shared" class="button secondary small" type="button" disabled>Export CSV</button></div>
+      <p id="shared-feedback" class="field-note page-feedback" role="status"></p>
+      <div class="table-scroll"><table><thead><tr><th>Short link</th><th>Destination URL</th><th>Total clicks</th><th>Access ends</th></tr></thead><tbody id="shared-link-rows"><tr><td colspan="4" class="empty">Loading shared links…</td></tr></tbody></table></div>
+    </section>`);
+  const rows = document.getElementById("shared-link-rows");
+  const search = document.getElementById("shared-search");
+  const exportButton = document.getElementById("export-shared");
+  let links = [];
+  const visibleLinks = () => links.filter(link => `${link.short_url} ${link.original_url}`.toLowerCase().includes(search.value.trim().toLowerCase()));
+  function render() {
+    const visible = visibleLinks();
+    rows.innerHTML = visible.length ? visible.map(link => `<tr><td><a href="/s/${encodeURIComponent(link.short_url)}" target="_blank" rel="noopener">${escapeHtml(location.host + "/s/" + link.short_url)}</a></td>
+      <td class="link-destination">${escapeHtml(link.original_url)}</td><td>${link.clicks.toLocaleString()}</td><td>${escapeHtml(localDate(link.end_date))}</td></tr>`).join("") : `<tr><td colspan="4" class="empty">${links.length ? "No links match your search." : "No links have been shared with you."}</td></tr>`;
+    exportButton.disabled = !visible.length;
+  }
+  search.addEventListener("input", render);
+  exportButton.addEventListener("click", () => downloadCsv("shared-links.csv", ["Short link", "Destination URL", "Total clicks", "Access ends"], visibleLinks().map(link => [location.origin + "/s/" + link.short_url, link.original_url, link.clicks, link.end_date])));
+  try {
+    links = await api("/shared-links");
+    render();
+  } catch (error) {
+    rows.innerHTML = '<tr><td colspan="4" class="empty">Couldn’t load shared links.</td></tr>';
+    document.getElementById("shared-feedback").textContent = error.message;
+  }
+}
+
+async function workspacesScreen(account) {
+  const { user } = account;
+  const coordinator = user.role === "coordinator";
+  const canCreate = user.role === "admin" || coordinator;
+  workspaceScreen(account, "Workspaces", `
+      <header class="page-head"><div><h1>Workspaces</h1><p id="workspace-summary" class="intro">${canCreate ? "Company workspaces" : "Your assigned workspaces"}</p></div>
+        ${canCreate ? '<button id="create-workspace-button" class="button primary" type="button">+ New workspace</button>' : ""}</header>
+      <p id="workspace-feedback" class="field-note page-feedback" role="status"></p>
+      <div id="workspace-cards" class="workspace-cards" aria-live="polite"><p class="subtle">Loading workspaces…</p></div>
       ${canCreate ? `
         <dialog id="create-workspace-dialog" class="card action-dialog" aria-labelledby="create-workspace-title">
-          <h2 id="create-workspace-title">Create workspace</h2>
+          <h2 id="create-workspace-title">New workspace</h2>
           <form id="create-workspace-form">
             <label>Workspace name<input name="name" maxlength="150" required autofocus></label>
             <p class="form-error" role="alert"></p>
@@ -402,106 +467,121 @@ function workspaceBrowser(account) {
               <button class="button primary" type="submit">Create workspace</button>
             </div>
           </form>
-        </dialog>` : ""}
-      ${coordinator ? `
-        <dialog id="add-workspace-member-dialog" class="card action-dialog" aria-labelledby="add-workspace-member-title">
-          <h2 id="add-workspace-member-title">Add member</h2>
-          <p id="add-member-workspace-name" class="subtle field-note"></p>
-          <form id="add-workspace-member-form">
-            <label>User ID<input name="user_id" type="number" min="1" step="1" required autofocus></label>
-            <p class="form-error" role="alert"></p>
-            <div class="form-actions">
-              <button id="cancel-workspace-member" class="button secondary" type="button">Cancel</button>
-              <button class="button primary" type="submit">Add member</button>
-            </div>
-          </form>
-        </dialog>` : ""}
-    </section>`;
-}
-
-async function adminWorkspacesScreen(account) {
-  workspaceScreen(account, "Workspaces", workspaceBrowser(account));
-  await setupWorkspaceLinks(account.user, document.getElementById("browse-workspace"));
-}
-
-function bindWorkspaceCreation(button, picker) {
-  const dialog = document.getElementById("create-workspace-dialog");
-  const form = document.getElementById("create-workspace-form");
-  button.addEventListener("click", () => {
-    form.reset();
-    form.querySelector(".form-error").textContent = "";
-    dialog.showModal();
-  });
-  document.getElementById("cancel-workspace-create").addEventListener("click", () => dialog.close());
-  bindForm("create-workspace-form", async fields => {
-    const workspace = await api("/create/createworkspace", { method: "POST", body: fields });
-    if (picker.disabled) picker.replaceChildren(new Option("Select a workspace", ""));
-    picker.add(new Option(workspace.name, String(workspace.id)));
-    picker.disabled = false;
-    picker.value = String(workspace.id);
-    dialog.close();
-    picker.dispatchEvent(new Event("change"));
-    document.getElementById("link-status").textContent = "Workspace created.";
-  });
-  button.disabled = false;
-}
-
-function bindWorkspaceMembership(button, picker) {
-  const dialog = document.getElementById("add-workspace-member-dialog");
-  const form = document.getElementById("add-workspace-member-form");
-  let workspaceId;
-
-  button.addEventListener("click", () => {
-    workspaceId = Number(picker.value);
-    document.getElementById("add-member-workspace-name").textContent = picker.selectedOptions[0].textContent;
-    form.reset();
-    form.querySelector(".form-error").textContent = "";
-    dialog.showModal();
-  });
-  document.getElementById("cancel-workspace-member").addEventListener("click", () => dialog.close());
-  bindForm("add-workspace-member-form", async fields => {
-    await api("/workspace/add_member", {
-      method: "POST",
-      body: { workspace_id: workspaceId, user_id: Number(fields.user_id) },
+        </dialog>` : ""}`);
+  const cards = document.getElementById("workspace-cards");
+  const feedback = document.getElementById("workspace-feedback");
+  let renderVersion = 0;
+  async function refresh() {
+    const version = ++renderVersion;
+    const workspaces = await api("/workspaces");
+    if (version !== renderVersion) return;
+    document.getElementById("workspace-summary").textContent = `${workspaces.length} ${workspaces.length === 1 ? "workspace" : "workspaces"}${canCreate ? ` in ${account.workspace_name}` : " assigned to you"}`;
+    cards.innerHTML = workspaces.length ? workspaces.map(workspace => `<article class="card workspace-card">
+      <a class="workspace-card-name" href="${escapeHtml(linksPage(user, workspace.id))}">${escapeHtml(workspace.name)}</a>
+      <span class="subtle" data-workspace-count="${workspace.id}">Loading links…</span>
+      <div class="workspace-card-actions"><a class="text-button" href="${escapeHtml(linksPage(user, workspace.id))}">View links →</a>
+      ${coordinator ? `<a class="text-button" href="/people?workspace=${workspace.id}">Add member</a>` : ""}</div>
+    </article>`).join("") : '<div class="card empty">No workspaces yet.</div>';
+    await Promise.all(workspaces.map(async workspace => {
+      const count = cards.querySelector(`[data-workspace-count="${workspace.id}"]`);
+      try {
+        const links = await api(`/workspaces/${workspace.id}/links`);
+        if (version === renderVersion && count) count.textContent = `${links.length} ${links.length === 1 ? "link" : "links"}`;
+      } catch {
+        if (version === renderVersion && count) count.textContent = "Link count unavailable";
+      }
+    }));
+  }
+  if (canCreate) {
+    const dialog = document.getElementById("create-workspace-dialog");
+    const form = document.getElementById("create-workspace-form");
+    document.getElementById("create-workspace-button").addEventListener("click", () => {
+      form.reset();
+      form.querySelector(".form-error").textContent = "";
+      dialog.showModal();
     });
-    dialog.close();
-    document.getElementById("link-status").textContent = "Member added.";
+    document.getElementById("cancel-workspace-create").addEventListener("click", () => dialog.close());
+    bindForm("create-workspace-form", async fields => {
+      const workspace = await api("/create/createworkspace", { method: "POST", body: fields });
+      sessionStorage.setItem(workspaceKey, String(workspace.id));
+      dialog.close();
+      feedback.textContent = `${workspace.name} created.`;
+      await refresh();
+    });
+  }
+  await refresh();
+}
+
+async function peopleScreen(account) {
+  workspaceScreen(account, "People", `
+    <header class="page-head"><div><h1>People</h1><p class="intro">Invite employees and add them to workspaces.</p></div><a class="button primary" href="/team/add-user">+ Add user</a></header>
+    <div class="add-layout"><section class="card add-card"><h2>Add existing employee</h2>
+      <form id="add-workspace-member-form">
+        <label>Workspace<select name="workspace_id" class="workspace-select" required disabled><option>Loading workspaces…</option></select></label>
+        <label>Employee ID<input name="user_id" type="number" min="1" step="1" required></label>
+        <p class="form-error" role="alert"></p>
+        <p id="people-feedback" class="field-note page-feedback" role="status"></p>
+        <div class="form-actions"><button class="button primary" type="submit" disabled>Add to workspace</button></div>
+      </form></section><section class="card next-card"><h2>Invite someone new</h2><p>Create a Member or Viewer account first, then use their employee ID to add them to a workspace.</p><a class="button secondary" href="/team/add-user">Add user</a></section></div>`);
+  const form = document.getElementById("add-workspace-member-form");
+  const picker = form.elements.workspace_id;
+  await loadWorkspaceOptions(picker);
+  form.elements.user_id.value = new URLSearchParams(location.search).get("employee") || "";
+  form.querySelector('[type="submit"]').disabled = picker.disabled;
+  picker.addEventListener("change", () => sessionStorage.setItem(workspaceKey, picker.value));
+  bindForm("add-workspace-member-form", async fields => {
+    await api("/workspace/add_member", { method: "POST", body: { workspace_id: Number(fields.workspace_id), user_id: Number(fields.user_id) } });
+    document.getElementById("people-feedback").textContent = "Employee added to workspace.";
+    form.elements.user_id.value = "";
   });
 }
 
-function linkTable() {
+function linkTable(user) {
+  const bulk = ["admin", "coordinator"].includes(user.role);
   return `
-    <div class="card table-scroll" tabindex="0" role="region" aria-label="Workspace links">
+    <section class="card links-panel">
+      <div class="table-controls"><div class="filters" id="link-filters"><button type="button" data-link-filter="all" aria-pressed="true">All <span id="all-link-count"></span></button><button type="button" data-link-filter="mine" aria-pressed="false">Created by me <span id="mine-link-count"></span></button></div><div class="table-tools"><input id="link-search" type="search" placeholder="Search URLs and owners" aria-label="Search links"><button class="button secondary small" id="export-links" type="button" disabled>Export CSV</button></div></div>
+      ${bulk ? '<div id="bulk-actions" class="bulk-actions" hidden><span id="selected-link-count"></span><button id="bulk-trash" class="button secondary small" type="button">Move to Trash</button></div>' : ""}
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Workspace links">
       <table class="links-table">
-        <thead><tr><th scope="col">Short link</th><th scope="col">Destination URL</th><th scope="col">Owner</th><th scope="col">Clicks</th><th scope="col" class="actions-head">Actions</th></tr></thead>
-        <tbody id="link-rows"><tr><td colspan="5" class="empty">Choose a workspace to see its links.</td></tr></tbody>
+        <thead><tr>${bulk ? '<th class="checkbox-cell"><input id="select-all-links" class="link-checkbox" type="checkbox" aria-label="Select all visible links"></th>' : ""}<th scope="col">Short link</th><th scope="col">Destination URL</th><th scope="col">Owner</th><th scope="col">Total clicks</th><th scope="col" class="actions-head">Actions</th></tr></thead>
+        <tbody id="link-rows"><tr><td colspan="${bulk ? 6 : 5}" class="empty">Choose a workspace to see its links.</td></tr></tbody>
       </table>
     </div>
+    </section>
     <dialog id="link-dialog" class="card action-dialog" aria-labelledby="link-dialog-title"></dialog>`;
 }
 
-function renderLinkRows(rows, links, user) {
-  rows.innerHTML = links.length ? links.map(link => `<tr>
-      <td><a href="/s/${encodeURIComponent(link.short_url)}" target="_blank" rel="noopener">${escapeHtml(location.host + "/s/" + link.short_url)}</a></td>
+function renderLinkRows(rows, links, user, selected, bulk) {
+  rows.innerHTML = links.length ? links.map(link => `<tr class="${user.role === "member" && link.created_by === user.id ? "own-link" : ""}${selected.has(link.id) ? " selected-link" : ""}">
+      ${bulk ? `<td class="checkbox-cell"><input class="link-checkbox" type="checkbox" data-select-link="${link.id}" ${selected.has(link.id) ? "checked" : ""} aria-label="Select ${escapeHtml(link.short_url)}"></td>` : ""}
+      <td><a href="${escapeHtml(linksPage(user, link.workspace_id, link.id))}">${escapeHtml(location.host + "/s/" + link.short_url)}</a></td>
       <td class="link-destination">${escapeHtml(link.original_url)}</td>
-      <td>${escapeHtml(link.owner_name)}</td>
+      <td>${escapeHtml(link.owner_name)}${link.created_by === user.id ? ' <span class="badge active">You</span>' : ""}</td>
       <td>${link.clicks.toLocaleString()}</td>
       <td><div class="row-actions">
-        ${user.role !== "member" || link.created_by === user.id ? `<button class="button secondary small" type="button" data-link-action="edit" data-link-id="${link.id}">Edit</button>` : ""}
+        ${canManageLink(user, link) ? `<button class="button secondary small" type="button" data-link-action="edit" data-link-id="${link.id}">Edit</button>` : ""}
+        <a class="button secondary small" href="${escapeHtml(linksPage(user, link.workspace_id, link.id))}">${canManageLink(user, link) ? "Details" : "View stats"}</a>
         <button class="button secondary small" type="button" data-link-action="qr" data-link-id="${link.id}">QR code</button>
         ${user.role === "admin" ? `<button class="button secondary small" type="button" data-link-action="viewer" data-link-id="${link.id}">Add viewer</button>` : ""}
+        ${canManageLink(user, link) ? `<button class="button danger-outline small" type="button" data-link-action="trash" data-link-id="${link.id}">Trash</button>` : ""}
       </div></td>
-    </tr>`).join("") : '<tr><td colspan="5" class="empty">No links yet.</td></tr>';
+    </tr>`).join("") : `<tr><td colspan="${bulk ? 6 : 5}" class="empty">No links match this view.</td></tr>`;
 }
 
 async function loadWorkspaceOptions(select) {
   const workspaces = await api("/workspaces");
   select.innerHTML = workspaces.length
-    ? '<option value="">Select a workspace</option>' + workspaces.map(workspace =>
+    ? workspaces.map(workspace =>
         `<option value="${workspace.id}">${escapeHtml(workspace.name)}</option>`
       ).join("")
     : '<option value="">No workspaces yet</option>';
   select.disabled = workspaces.length === 0;
+  if (workspaces.length) {
+    select.value = workspaceSelection(workspaces);
+    sessionStorage.setItem(workspaceKey, select.value);
+  }
+  return workspaces;
 }
 
 async function setupWorkspaceLinks(user, picker) {
@@ -509,17 +589,42 @@ async function setupWorkspaceLinks(user, picker) {
   const feedback = document.getElementById("link-status");
   const dialog = document.getElementById("link-dialog");
   const form = document.getElementById("create-link");
-  const createButton = form?.querySelector('[type="submit"]');
-  const memberButton = document.getElementById("add-workspace-member-button");
+  const createButton = form.querySelector('[type="submit"]');
+  const search = document.getElementById("link-search");
+  const filters = document.getElementById("link-filters");
+  const exportButton = document.getElementById("export-links");
+  const selectAll = document.getElementById("select-all-links");
+  const bulk = Boolean(selectAll);
+  const selected = new Set();
+  let filter = "all";
   let links = [];
   let requestNumber = 0;
+  const visibleLinks = () => links.filter(link => (filter === "all" || link.created_by === user.id) && `${link.short_url} ${link.original_url} ${link.owner_name}`.toLowerCase().includes(search.value.trim().toLowerCase()));
 
-  function renderRows() {
-    renderLinkRows(rows, links, user);
+  function updateBulkSelection() {
+    if (!bulk) return;
+    const visible = visibleLinks();
+    selectAll.disabled = !visible.length;
+    selectAll.checked = visible.length > 0 && visible.every(link => selected.has(link.id));
+    selectAll.indeterminate = selected.size > 0 && !selectAll.checked;
+    document.getElementById("bulk-actions").hidden = !selected.size;
+    document.getElementById("selected-link-count").textContent = `${selected.size} selected`;
+    rows.querySelectorAll("[data-select-link]").forEach(checkbox => {
+      checkbox.checked = selected.has(Number(checkbox.dataset.selectLink));
+      checkbox.closest("tr").classList.toggle("selected-link", checkbox.checked);
+    });
   }
 
-  if (form) {
-    bindForm("create-link", async fields => {
+  function renderRows() {
+    const visible = visibleLinks();
+    renderLinkRows(rows, visible, user, selected, bulk);
+    document.getElementById("all-link-count").textContent = links.length;
+    document.getElementById("mine-link-count").textContent = links.filter(link => link.created_by === user.id).length;
+    exportButton.disabled = !visible.length;
+    updateBulkSelection();
+  }
+
+  bindForm("create-link", async fields => {
       feedback.textContent = "";
       if (!fields.workspace_id) throw new Error("Select a workspace");
       picker.disabled = true;
@@ -531,11 +636,60 @@ async function setupWorkspaceLinks(user, picker) {
         links.unshift({ ...link, owner_name: user.name, clicks: 0 });
         form.elements.short_url.value = "";
         form.elements.long_url.value = "";
+        selected.clear();
         renderRows();
         feedback.textContent = "Link created.";
       } finally {
         picker.disabled = false;
       }
+  });
+
+  search.addEventListener("input", () => { selected.clear(); renderRows(); });
+  filters.addEventListener("click", event => {
+    const button = event.target.closest("[data-link-filter]");
+    if (!button) return;
+    filter = button.dataset.linkFilter;
+    filters.querySelector('[aria-pressed="true"]').setAttribute("aria-pressed", "false");
+    button.setAttribute("aria-pressed", "true");
+    selected.clear();
+    renderRows();
+  });
+  exportButton.addEventListener("click", () => downloadCsv("links.csv", ["Short link", "Destination URL", "Owner", "Total clicks"], visibleLinks().map(link => [location.origin + "/s/" + link.short_url, link.original_url, link.owner_name, link.clicks])));
+
+  if (bulk) {
+    selectAll.addEventListener("change", () => {
+      selected.clear();
+      if (selectAll.checked) visibleLinks().forEach(link => selected.add(link.id));
+      updateBulkSelection();
+    });
+    rows.addEventListener("change", event => {
+      const checkbox = event.target.closest("[data-select-link]");
+      if (!checkbox) return;
+      const id = Number(checkbox.dataset.selectLink);
+      if (checkbox.checked) selected.add(id);
+      else selected.delete(id);
+      updateBulkSelection();
+    });
+    document.getElementById("bulk-trash").addEventListener("click", () => {
+      const chosen = links.filter(link => selected.has(link.id));
+      dialog.innerHTML = `<h2 id="link-dialog-title">Move ${chosen.length} links to Trash?</h2><p>These links stop redirecting until restored.</p><form id="bulk-trash-form"><p class="form-error" role="alert"></p><div class="form-actions"><button id="cancel-bulk-trash" class="button secondary" type="button">Cancel</button><button class="button danger" type="submit">Move to Trash</button></div></form>`;
+      document.getElementById("cancel-bulk-trash").addEventListener("click", () => dialog.close());
+      bindForm("bulk-trash-form", async () => {
+        const successes = new Set();
+        const failures = [];
+        for (const item of chosen) {
+          try {
+            await api(`/links/${item.id}`, { method: "DELETE" });
+            successes.add(item.id);
+          } catch (error) { failures.push(`${item.short_url}: ${error.message}`); }
+        }
+        links = links.filter(item => !successes.has(item.id));
+        selected.clear();
+        dialog.close();
+        renderRows();
+        feedback.textContent = `${successes.size} links moved to Trash.${failures.length ? ` ${failures.join(" · ")}` : ""}`;
+      });
+      dialog.showModal();
     });
   }
 
@@ -543,12 +697,22 @@ async function setupWorkspaceLinks(user, picker) {
     const button = event.target.closest("[data-link-action]");
     if (!button) return;
     const link = links.find(item => item.id === Number(button.dataset.linkId));
+    if (!link) return;
     if (button.dataset.linkAction === "qr") {
       showLinkQr(dialog, link);
       return;
     }
     if (button.dataset.linkAction === "viewer") {
       showAddViewer(dialog, link);
+      return;
+    }
+    if (button.dataset.linkAction === "trash") {
+      trashLinkDialog(dialog, link, () => {
+        links = links.filter(item => item.id !== link.id);
+        selected.delete(link.id);
+        renderRows();
+        feedback.textContent = "Link moved to Trash.";
+      });
       return;
     }
 
@@ -559,42 +723,43 @@ async function setupWorkspaceLinks(user, picker) {
     });
   });
 
-  picker.addEventListener("change", async () => {
+  async function loadLinks() {
     const workspaceId = picker.value;
-    if (memberButton) memberButton.hidden = !workspaceId;
     const currentRequest = ++requestNumber;
     feedback.textContent = "";
     links = [];
-    if (createButton) createButton.disabled = true;
-    rows.innerHTML = `<tr><td colspan="5" class="empty">${workspaceId ? "Loading links…" : "Choose a workspace to see its links."}</td></tr>`;
+    selected.clear();
+    createButton.disabled = true;
+    renderRows();
+    rows.innerHTML = `<tr><td colspan="${bulk ? 6 : 5}" class="empty">${workspaceId ? "Loading links…" : "No workspaces yet."}</td></tr>`;
     if (!workspaceId) return;
+    sessionStorage.setItem(workspaceKey, workspaceId);
+    history.replaceState(null, "", linksPage(user, workspaceId));
 
     try {
       const result = await api(`/workspaces/${encodeURIComponent(workspaceId)}/links`);
       if (currentRequest !== requestNumber) return;
       links = result;
       renderRows();
-      if (createButton) createButton.disabled = false;
+      createButton.disabled = false;
     } catch (error) {
       if (currentRequest === requestNumber) {
-        rows.innerHTML = '<tr><td colspan="5" class="empty">Couldn’t load links.</td></tr>';
+        rows.innerHTML = `<tr><td colspan="${bulk ? 6 : 5}" class="empty">Couldn’t load links.</td></tr>`;
         feedback.textContent = error.message;
       }
     }
-  });
+  }
+  picker.addEventListener("change", loadLinks);
 
   try {
     await loadWorkspaceOptions(picker);
-    if (picker.disabled) rows.innerHTML = '<tr><td colspan="5" class="empty">No workspaces yet.</td></tr>';
+    await loadLinks();
   } catch (error) {
     picker.innerHTML = '<option value="">Couldn’t load workspaces</option>';
-    rows.innerHTML = '<tr><td colspan="5" class="empty">Couldn’t load workspaces.</td></tr>';
+    rows.innerHTML = `<tr><td colspan="${bulk ? 6 : 5}" class="empty">Couldn’t load workspaces.</td></tr>`;
     feedback.textContent = error.message;
   }
 
-  const workspaceButton = document.getElementById("create-workspace-button");
-  if (workspaceButton) bindWorkspaceCreation(workspaceButton, picker);
-  if (memberButton) bindWorkspaceMembership(memberButton, picker);
 }
 
 function editLinkDialog(dialog, link, endpoint, onSave) {
@@ -620,7 +785,33 @@ function editLinkDialog(dialog, link, endpoint, onSave) {
   dialog.showModal();
 }
 
-async function adminLinksScreen(account) {
+function trashLinkDialog(dialog, link, onSave) {
+  dialog.innerHTML = `
+    <h2 id="link-dialog-title">Move link to Trash?</h2>
+    <p class="subtle field-note">${escapeHtml(link.short_url)}</p>
+    <p>The link will stop redirecting. You can restore it from Trash before permanent deletion.</p>
+    <form id="trash-link-form">
+      <p class="form-error" role="alert"></p>
+      <div class="form-actions">
+        <button id="cancel-trash-link" class="button secondary" type="button">Cancel</button>
+        <button class="button danger" type="submit">Move to Trash</button>
+      </div>
+    </form>`;
+  document.getElementById("cancel-trash-link").addEventListener("click", () => dialog.close());
+  bindForm("trash-link-form", async () => {
+    await api(`/links/${link.id}`, { method: "DELETE" });
+    dialog.close();
+    onSave();
+  });
+  dialog.showModal();
+}
+
+async function linksScreen(account) {
+  const params = new URLSearchParams(location.search);
+  if (params.has("link")) {
+    await linkDetailScreen(account, Number(params.get("workspace")), Number(params.get("link")));
+    return;
+  }
   workspaceScreen(account, "Links", `
     <header class="page-head"><div>
       <p class="page-context">${escapeHtml(account.workspace_name)}</p>
@@ -632,7 +823,7 @@ async function adminLinksScreen(account) {
         <label for="short-link-alias">Short link</label>
         <span class="link-alias">
           <span aria-hidden="true">${escapeHtml(location.host)}/s/</span>
-          <input id="short-link-alias" name="short_url" placeholder="team-docs" maxlength="255" required>
+          <input id="short-link-alias" name="short_url" placeholder="team-docs" maxlength="10" pattern="[A-Za-z0-9_\\-]+" required>
         </span>
       </div>
       <label>Workspace<select name="workspace_id" class="workspace-select" required disabled><option>Loading workspaces…</option></select></label>
@@ -640,34 +831,125 @@ async function adminLinksScreen(account) {
       <p class="form-error" role="alert"></p>
     </form>
     <p class="subtle field-note" id="link-status" role="status"></p>
-    ${linkTable()}`);
+    ${linkTable(account.user)}`);
   await setupWorkspaceLinks(account.user, document.getElementById("create-link").elements.workspace_id);
+}
+
+async function linkDetailScreen(account, workspaceId, linkId) {
+  const { user } = account;
+  if (!Number.isInteger(workspaceId) || workspaceId <= 0 || !Number.isInteger(linkId) || linkId <= 0) {
+    location.replace(linksPage(user));
+    return;
+  }
+  const [workspaces, links] = await Promise.all([api("/workspaces"), api(`/workspaces/${workspaceId}/links`)]);
+  const link = links.find(item => item.id === linkId);
+  const workspace = workspaces.find(item => item.id === workspaceId);
+  sessionStorage.setItem(workspaceKey, String(workspaceId));
+  const back = linksPage(user, workspaceId);
+  if (!link) {
+    workspaceScreen(account, "Link details", `<a class="back-link" href="${escapeHtml(back)}">← Links</a><section class="card empty">Link is unavailable.</section>`);
+    return;
+  }
+  const canManage = canManageLink(user, link);
+  const shortUrl = `${location.origin}/s/${link.short_url}`;
+  workspaceScreen(account, "Link details", `
+    <a class="back-link" href="${escapeHtml(back)}">← Links</a>
+    <header class="page-head detail-heading"><div><p class="page-context">${escapeHtml(workspace?.name || account.workspace_name)}</p><h1>${escapeHtml(link.short_url)}</h1>
+      <p class="detail-url"><a href="/s/${encodeURIComponent(link.short_url)}" target="_blank" rel="noopener">${escapeHtml(location.host + "/s/" + link.short_url)}</a> <span class="subtle">→</span> <span id="link-destination">${escapeHtml(link.original_url)}</span></p><p class="subtle">Owner: ${escapeHtml(link.owner_name)}${link.created_by === user.id ? " (you)" : ""}</p></div>
+      <div class="detail-actions"><button id="copy-link" class="button secondary small" type="button">Copy link</button><button id="detail-export" class="button secondary small" type="button">Export CSV</button><button id="detail-qr" class="button secondary small" type="button">QR code</button>
+      ${user.role === "admin" ? '<button id="detail-share" class="button secondary small" type="button">Add viewer</button>' : ""}
+      ${canManage ? '<button id="detail-edit" class="button primary small" type="button">Edit</button><button id="detail-trash" class="button danger-outline small" type="button">Trash</button>' : ""}</div></header>
+    ${!canManage ? notice("You have view access to this link.") : ""}
+    <p id="detail-feedback" class="field-note page-feedback" role="status"></p>
+    <section class="status-grid detail-stats" aria-label="Link analytics">
+      <div class="status-card"><span>Total clicks</span><strong>${link.clicks.toLocaleString()}</strong></div>
+      <div class="status-card"><span>Top source · 30 days</span><strong class="source-value" id="detail-top-source">—</strong></div>
+      <div class="status-card"><span>Clicks from top source · 30 days</span><strong id="detail-source-clicks">—</strong></div>
+    </section>
+    ${canManage ? '<section class="card home-card activity-card"><h2>Edit history</h2><div id="detail-history" aria-live="polite">Loading history…</div></section>' : ""}
+    <dialog id="link-dialog" class="card action-dialog" aria-labelledby="link-dialog-title"></dialog>`);
+
+  const feedback = document.getElementById("detail-feedback");
+  const dialog = document.getElementById("link-dialog");
+  let analytics;
+  const loadAnalytics = async () => {
+    try {
+      analytics = await api(`/links/${link.id}/analytics`);
+      document.getElementById("detail-top-source").textContent = analytics.top_source_clicks ? analytics.top_source : "No clicks yet";
+      document.getElementById("detail-source-clicks").textContent = analytics.top_source_clicks.toLocaleString();
+    } catch (error) { feedback.textContent = error.message; }
+  };
+  const loadHistory = async () => {
+    const container = document.getElementById("detail-history");
+    if (!container) return;
+    try {
+      const edits = await api(`/links/${link.id}/edit-history`);
+      container.innerHTML = edits.length ? `<ul class="activity-list">${edits.map(edit => `<li>
+        <time class="subtle">${escapeHtml(localDate(edit.edited_at))}</time><div><strong>${escapeHtml(edit.editor_name)}</strong> changed the destination<div class="activity-change"><span>${escapeHtml(edit.old_url)}</span><span aria-hidden="true">→</span><span>${escapeHtml(edit.new_url)}</span></div></div>
+      </li>`).join("")}</ul>` : '<p class="subtle">No edits yet.</p>';
+    } catch (error) { container.textContent = error.message; }
+  };
+  document.getElementById("copy-link").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(shortUrl); feedback.textContent = "Link copied."; }
+    catch { feedback.textContent = "Select the short link to copy it."; }
+  });
+  document.getElementById("detail-export").addEventListener("click", () => downloadCsv(`${link.short_url}.csv`, ["Short link", "Destination URL", "Owner", "Total clicks", "Top source (30 days)", "Clicks from top source"], [[shortUrl, link.original_url, link.owner_name, link.clicks, analytics?.top_source_clicks ? analytics.top_source : "", analytics?.top_source_clicks ?? ""]]));
+  document.getElementById("detail-qr").addEventListener("click", () => showLinkQr(dialog, link));
+  document.getElementById("detail-share")?.addEventListener("click", () => showAddViewer(dialog, link));
+  document.getElementById("detail-edit")?.addEventListener("click", () => editLinkDialog(dialog, link, "/links", () => {
+    document.getElementById("link-destination").textContent = link.original_url;
+    feedback.textContent = "Link updated.";
+    loadHistory();
+  }));
+  document.getElementById("detail-trash")?.addEventListener("click", () => trashLinkDialog(dialog, link, () => location.assign(back)));
+  await Promise.all([loadAnalytics(), loadHistory()]);
 }
 
 async function showAddViewer(dialog, link) {
   dialog.innerHTML = `
     <h2 id="link-dialog-title">Add viewer</h2>
     <p class="subtle field-note">${escapeHtml(link.short_url)}</p>
-    <label for="link-viewer">Viewer</label>
-    <select class="link-viewer-select" id="link-viewer" disabled><option>Loading viewers…</option></select>
-    <p class="subtle field-note" id="viewer-share-status" role="status">Viewer sharing is coming soon.</p>
-    <form method="dialog" class="form-actions">
-      <button class="button secondary" type="submit">Close</button>
-      <button class="button primary" type="button" disabled>Add viewer</button>
+    <form id="share-link">
+      <label>Find a viewer<input id="viewer-search" type="search" placeholder="Search name or email" disabled></label>
+      <label for="link-viewer">Viewer</label>
+      <select class="link-viewer-select" id="link-viewer" name="viewer_id" required disabled><option>Loading viewers…</option></select>
+      <label>Access ends<input type="date" name="end_date" min="${dateAfter(0)}" value="${dateAfter(30)}" required></label>
+      <div class="date-presets"><button class="button secondary small" type="button" data-share-days="7">In 7 days</button><button class="button secondary small" type="button" data-share-days="30">In 30 days</button></div>
+      <p class="form-error" role="alert"></p>
+      <p class="subtle field-note" id="viewer-share-status" role="status"></p>
+      <div class="form-actions">
+        <button id="cancel-share" class="button secondary" type="button">Close</button>
+        <button class="button primary" type="submit" disabled>Add viewer</button>
+      </div>
     </form>`;
   const select = dialog.querySelector("#link-viewer");
+  const search = dialog.querySelector("#viewer-search");
   const status = dialog.querySelector("#viewer-share-status");
+  const submit = dialog.querySelector('[type="submit"]');
   dialog.showModal();
+  document.getElementById("cancel-share").addEventListener("click", () => dialog.close());
+  const date = dialog.querySelector('[name="end_date"]');
+  dialog.querySelectorAll("[data-share-days]").forEach(button => button.addEventListener("click", () => { date.value = dateAfter(Number(button.dataset.shareDays)); }));
+  bindForm("share-link", async fields => {
+    const end_date = new Date(`${fields.end_date}T23:59:59`).toISOString();
+    await api("/admin/add_user/linkshare", { method: "POST", body: {
+      link_id: link.id, viewer_id: Number(fields.viewer_id), end_date
+    } });
+    status.textContent = "Link shared. Notification and email queued.";
+  });
 
   try {
     const users = await api("/admin/users");
     const viewers = users.filter(user => user.role === "viewer" && user.status === "active");
-    select.innerHTML = viewers.length
-      ? '<option value="">Select a viewer</option>' + viewers.map(viewer =>
-          `<option value="${viewer.id}">${escapeHtml(viewer.name)} (${escapeHtml(viewer.email)})</option>`
-        ).join("")
-      : "<option>No active viewers</option>";
-    select.disabled = viewers.length === 0;
+    function renderViewers() {
+      const visible = viewers.filter(viewer => `${viewer.name} ${viewer.email}`.toLowerCase().includes(search.value.trim().toLowerCase()));
+      select.innerHTML = visible.length ? '<option value="">Select a viewer</option>' + visible.map(viewer => `<option value="${viewer.id}">${escapeHtml(viewer.name)} (${escapeHtml(viewer.email)})</option>`).join("") : '<option value="">No matching active viewers</option>';
+      select.disabled = !visible.length;
+      submit.disabled = !visible.length;
+    }
+    search.disabled = !viewers.length;
+    search.addEventListener("input", renderViewers);
+    renderViewers();
   } catch (error) {
     select.innerHTML = "<option>Couldn’t load viewers</option>";
     status.textContent = error.message;
@@ -714,6 +996,12 @@ function localDate(value) {
   return value ? new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "Never";
 }
 
+function dateAfter(days) {
+  const date = new Date();
+  date.setDate(date.getDate() + days);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
 async function usersScreen(account, message = "") {
   const users = await api("/admin/users");
   const counts = Object.fromEntries(Object.keys(userStatuses).map(status => [
@@ -753,12 +1041,12 @@ async function usersScreen(account, message = "") {
   function renderRows() {
     const query = search.value.trim().toLowerCase();
     const visible = users.filter(user => (!roleFilter || roleFilter === user.role)
-      && `${user.name} ${user.email}`.toLowerCase().includes(query));
+      && `${user.name} ${user.email} ${user.id}`.toLowerCase().includes(query));
     rows.innerHTML = visible.length ? visible.map(user => {
       const status = userStatus(user);
       const isEmployee = user.role !== "admin";
       return `<tr>
-        <td><strong>${escapeHtml(user.name)}</strong>${user.id === account.user.id ? ' <span class="subtle">(you)</span>' : ""}<small>${escapeHtml(user.email)}</small></td>
+        <td><strong>${escapeHtml(user.name)}</strong>${user.id === account.user.id ? ' <span class="subtle">(you)</span>' : ""}<small>${escapeHtml(user.email)} · ID ${user.id}</small></td>
         <td><span class="badge role-${user.role}">${roleNames[user.role]}</span></td>
         <td><span class="badge ${status}">${userStatuses[status]}</span>
           ${["waiting", "expired"].includes(status) ? `<small>${status === "expired" ? "Expired" : "Expires"} ${localDate(user.temporary_password_expires_at)}</small>` : ""}</td>
@@ -766,7 +1054,8 @@ async function usersScreen(account, message = "") {
         <td><div class="row-actions">
           ${isEmployee && status === "active" ? `<button class="button secondary small" type="button" data-action="reset" data-user="${user.id}">Send reset link</button>` : ""}
           ${isEmployee && status === "expired" ? `<button class="button secondary small" type="button" data-action="reissue" data-user="${user.id}">Issue new password</button>` : ""}
-          ${isEmployee && status !== "disabled" ? `<button class="button danger-outline small" type="button" data-action="disable" data-user="${user.id}">Disable</button>` : ""}
+          ${isEmployee && status === "active" ? `<button class="button danger-outline small" type="button" data-action="disable" data-user="${user.id}">Disable</button>` : ""}
+          ${isEmployee && status === "disabled" ? `<button class="button secondary small" type="button" data-action="enable" data-user="${user.id}">Enable</button>` : ""}
         </div></td>
       </tr>`;
     }).join("") : '<tr><td colspan="5" class="empty">No users match your search.</td></tr>';
@@ -796,6 +1085,10 @@ function confirmUserAction(account, user, action) {
       title: `Disable ${user.name}?`, detail: "They’ll be signed out of Snip and can no longer sign in.",
       button: "Disable user", endpoint: "disable", method: "PATCH",
     },
+    enable: {
+      title: `Enable ${user.name}?`, detail: "They will be able to sign in again.",
+      button: "Enable user", endpoint: "enable", method: "PATCH",
+    },
     reset: {
       title: "Send a password reset link?", detail: "The email link expires after 15 minutes.",
       button: "Send reset link", endpoint: "password_reset", method: "POST",
@@ -823,8 +1116,8 @@ function confirmUserAction(account, user, action) {
     dialog.close();
     if (action === "reissue") {
       temporaryPasswordScreen(account, result, true);
-    } else if (action === "disable") {
-      await usersScreen(account, `${user.name} was disabled.`);
+    } else if (action === "disable" || action === "enable") {
+      await usersScreen(account, `${user.name} was ${action === "disable" ? "disabled" : "enabled"}.`);
     } else {
       document.getElementById("user-feedback").innerHTML = notice("Password reset email queued.", "success");
     }
@@ -834,10 +1127,10 @@ function confirmUserAction(account, user, action) {
 
 function addUserScreen(account) {
   const admin = account.user.role === "admin";
-  const back = admin ? "/admin" : "/home";
+  const back = admin ? "/admin" : "/people";
   const roles = admin ? ["coordinator", "member", "viewer"] : ["member", "viewer"];
   workspaceScreen(account, "Add user", `
-    <a class="back-link" href="${back}">← ${admin ? "Users" : "Home"}</a>
+    <a class="back-link" href="${back}">← ${admin ? "Users" : "People"}</a>
     <header class="page-head"><div><h1>Add user</h1><p class="intro">Create an account for someone in your workspace.</p></div></header>
     <div class="add-layout">
       <section class="card add-card">
@@ -872,18 +1165,19 @@ function addUserScreen(account) {
 
 function temporaryPasswordScreen(account, { user, temporary_password }, reissued = false) {
   const title = reissued ? "New temporary password" : `${user.name} was added`;
-  const back = account.user.role === "admin" ? "/admin" : "/home";
+  const back = account.user.role === "admin" ? "/admin" : "/people";
   workspaceScreen(account, title, `
     <section class="card receipt">
       <span class="status-mark active" aria-hidden="true">✓</span>
       <h1>${escapeHtml(title)}</h1>
-      <p class="intro">${escapeHtml(user.email)} · ${roleNames[user.role]}</p>
+      <p class="intro">${escapeHtml(user.email)} · ${roleNames[user.role]} · Employee ID ${user.id}</p>
       <h2>Temporary password</h2>
       <div class="code"><code id="temporary-password"></code><button id="copy-password" class="button primary small" type="button">Copy</button></div>
       <p id="copy-status" class="subtle field-note" role="status"></p>
       ${notice(`Shown once. Expires ${localDate(user.temporary_password_expires_at)}.`, "waiting")}
       <p class="subtle">Share the password and the <a href="/sign-in">employee sign-in link</a> directly with the employee.</p>
       <div class="form-actions">
+        ${!reissued && account.user.role === "coordinator" ? `<a class="button secondary" href="/people?employee=${user.id}">Add to workspace</a>` : ""}
         ${reissued ? "" : '<a class="button secondary" href="/team/add-user">Add another</a>'}
         <a class="button primary" href="${back}">Done</a>
       </div>
@@ -900,21 +1194,310 @@ function temporaryPasswordScreen(account, { user, temporary_password }, reissued
   });
 }
 
+async function reportsScreen(account) {
+  const workspaces = await api("/reports/workspaces");
+  const workspaceNames = new Map(workspaces.map(workspace => [workspace.id, workspace.name]));
+  workspaceScreen(account, "Reports", `
+    <header class="page-head"><div><h1>Reports</h1><p class="intro">Generate click analytics for a workspace.</p></div></header>
+    <form id="create-report" class="card add-card report-form">
+      <h2>New report</h2>
+      <label>Workspace<select name="workspace_id" class="workspace-select" required>
+        <option value="">Select a workspace</option>
+        ${workspaces.map(workspace => `<option value="${workspace.id}">${escapeHtml(workspace.name)}</option>`).join("")}
+      </select></label>
+      <div class="fields-row">
+        <label>Start date<input name="start_date" type="date" value="${dateAfter(-29)}" required></label>
+        <label>End date<input name="end_date" type="date" value="${dateAfter(0)}" required></label>
+      </div>
+      <label>Format<select name="format" class="workspace-select"><option value="pdf">PDF</option><option value="csv">CSV</option></select></label>
+      <button type="submit" class="button primary" ${workspaces.length ? "" : "disabled"}>Generate report</button>
+      <p class="subtle field-note">Reports run in the background. Ready reports remain available for seven days.</p>
+      <p class="form-error" role="alert"></p>
+    </form>
+    <p class="subtle field-note" id="report-feedback" role="status"></p>
+    <h2 class="section-title">Recent reports</h2>
+    <div class="card table-scroll">
+      <table><thead><tr><th>Workspace</th><th>Date range</th><th>Format</th><th>Status</th><th>Requested</th><th>Expires</th><th>Actions</th></tr></thead>
+        <tbody id="report-rows"></tbody>
+      </table>
+    </div>`);
+
+  const rows = document.getElementById("report-rows");
+  const feedback = document.getElementById("report-feedback");
+  let reports = [];
+  let refreshTimer;
+  let renderedReports;
+  if (workspaces.length) document.querySelector('#create-report [name="workspace_id"]').value = workspaceSelection(workspaces);
+  async function refreshReports() {
+    clearTimeout(refreshTimer);
+    reports = await api("/reports");
+    const signature = JSON.stringify(reports.map(report => [report, Boolean(report.expires_at && Date.parse(report.expires_at) <= Date.now())]));
+    if (signature !== renderedReports) {
+      renderedReports = signature;
+      rows.innerHTML = reports.length ? reports.map(report => {
+      const expired = report.expires_at && Date.parse(report.expires_at) <= Date.now();
+      const status = expired ? "expired" : report.status;
+      return `<tr><td>${escapeHtml(workspaceNames.get(report.workspace_id) || `Workspace ${report.workspace_id}`)}</td>
+        <td><span class="date-range-part">${escapeHtml(report.start_date)}</span> – <span class="date-range-part">${escapeHtml(report.end_date)}</span></td><td>${escapeHtml(report.format.toUpperCase())}</td>
+        <td><span class="badge ${status === "ready" ? "active" : status === "failed" || status === "expired" ? "expired" : "waiting"}">${escapeHtml(status)}</span></td>
+        <td>${escapeHtml(localDate(report.created_at))}</td>
+        <td>${report.expires_at ? escapeHtml(localDate(report.expires_at)) : "—"}</td>
+        <td>${status === "ready" ? `<button class="button secondary small" data-report="${report.id}" data-action="download">Download</button>` : status === "failed" ? `<button class="button secondary small" data-report="${report.id}" data-action="retry">Try again</button>` : "—"}</td></tr>`;
+      }).join("") : '<tr><td colspan="7" class="empty">No reports yet.</td></tr>';
+    }
+    if (reports.some(report => ["queued", "running"].includes(report.status))) {
+      refreshTimer = setTimeout(() => refreshReports().catch(error => { feedback.textContent = error.message; }), 2000);
+    }
+  }
+
+  bindForm("create-report", async fields => {
+    if (fields.end_date < fields.start_date) throw new Error("End date must be on or after start date.");
+    await api("/reports", { method: "POST", body: { ...fields, workspace_id: Number(fields.workspace_id) } });
+    feedback.textContent = "Report queued.";
+    await refreshReports();
+  });
+
+  rows.addEventListener("click", async event => {
+    const button = event.target.closest("[data-report]");
+    if (!button) return;
+    const report = reports.find(item => item.id === Number(button.dataset.report));
+    button.disabled = true;
+    try {
+      if (button.dataset.action === "retry") {
+        const { workspace_id, start_date, end_date, format } = report;
+        await api("/reports", { method: "POST", body: { workspace_id, start_date, end_date, format } });
+        feedback.textContent = "Report queued.";
+        await refreshReports();
+      } else {
+        const blob = await api(`/reports/${report.id}/download`, { download: true });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = `report-${report.id}.${report.format}`;
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch (error) {
+      feedback.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  await refreshReports();
+}
+
+async function notificationsScreen(account) {
+  workspaceScreen(account, "Notifications", `
+    <header class="page-head"><div><h1>Notifications</h1><p class="intro" id="notification-count">Loading notifications…</p></div>
+      <button class="button secondary" id="read-all" type="button" disabled>Mark all as read</button>
+    </header>
+    <p class="form-error" id="notification-error" role="alert"></p>
+    <div class="card home-card" id="notification-feed" aria-live="polite"></div>`);
+
+  const feed = document.getElementById("notification-feed");
+  const count = document.getElementById("notification-count");
+  const button = document.getElementById("read-all");
+  const errorBox = document.getElementById("notification-error");
+
+  async function refresh() {
+    const data = await api("/notifications");
+    count.textContent = `${data.unread_count} unread`;
+    updateUnread(data.unread_count);
+    button.disabled = !data.unread_count;
+    feed.innerHTML = data.notifications.length ? `<ul class="notification-list">${data.notifications.map(item => `
+      <li class="${item.read_at ? "" : "notification-unread"}"><div class="notification-heading"><strong>${escapeHtml(item.title)}</strong> ${item.read_at ? "" : '<span class="badge active">New</span>'}</div>
+        <span class="subtle">${escapeHtml(localDate(item.created_at))}</span>
+        <p>${escapeHtml(item.body)}</p>
+        ${item.link?.startsWith("/") && !item.link.startsWith("//") ? `<a href="${escapeHtml(item.link)}">View details</a>` : ""}</li>`).join("")}</ul>` : '<p class="subtle">No notifications yet.</p>';
+  }
+
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    errorBox.textContent = "";
+    try {
+      await api("/notifications/read-all", { method: "POST" });
+      await refresh();
+    } catch (error) {
+      errorBox.textContent = error.message;
+      button.disabled = false;
+    }
+  });
+  await refresh();
+}
+
+async function emailsScreen(account) {
+  workspaceScreen(account, "Email log", `
+    <header class="page-head"><div><h1>Email log</h1><p class="intro">Track email delivery and retry failed messages.</p></div>
+      <button class="button primary" id="retry-all-emails" type="button" disabled>Retry all failed</button>
+    </header>
+    <p id="email-feedback" class="subtle field-note" role="status"></p>
+    <section class="status-grid detail-stats" id="email-stats" aria-label="Email delivery summary"></section>
+    <section class="card"><div class="table-controls"><div id="email-filters" class="filters">${["all", "sent", "retrying", "failed"].map(status => `<button data-email-filter="${status}" aria-pressed="${status === "all"}" type="button">${status[0].toUpperCase() + status.slice(1)}</button>`).join("")}</div><input id="email-search" type="search" placeholder="Search recipient or template" aria-label="Search emails"></div><div class="table-scroll"><table>
+      <thead><tr><th>Recipient</th><th>Template</th><th>Status</th><th>Attempt</th><th>Last SMTP response</th><th>Next retry</th><th>Action</th></tr></thead>
+      <tbody id="email-rows"></tbody>
+    </table></div></section>`);
+
+  const rows = document.getElementById("email-rows");
+  const feedback = document.getElementById("email-feedback");
+  const retryAll = document.getElementById("retry-all-emails");
+  const search = document.getElementById("email-search");
+  const filters = document.getElementById("email-filters");
+  let emails = [];
+  let filter = "all";
+  let refreshTimer;
+  let renderedEmails;
+
+  function render() {
+    const matching = emails.filter(email => (filter === "all" || email.status === filter) && `${email.recipient} ${email.template}`.toLowerCase().includes(search.value.trim().toLowerCase()));
+    rows.innerHTML = matching.length ? matching.map(email => `<tr>
+      <td>${escapeHtml(email.recipient)}</td><td>${escapeHtml(email.template)}</td>
+      <td><span class="badge ${email.status === "sent" ? "active" : email.status === "failed" ? "expired" : "waiting"}">${escapeHtml(email.status)}</span></td>
+      <td>${email.attempt}/4</td><td class="link-destination">${escapeHtml(email.last_response || "—")}</td>
+      <td>${email.next_try_at ? escapeHtml(localDate(email.next_try_at)) : "—"}</td>
+      <td>${email.can_retry ? `<button class="button secondary small" data-retry-email="${email.id}">Retry now</button>` : "—"}</td>
+    </tr>`).join("") : '<tr><td colspan="7" class="empty">No matching email deliveries.</td></tr>';
+  }
+
+  async function refresh() {
+    clearTimeout(refreshTimer);
+    emails = await api("/admin/emails");
+    retryAll.disabled = !emails.some(email => email.can_retry);
+    const sentLastDay = emails.filter(email => email.status === "sent" && Date.parse(email.sent_at) >= Date.now() - 86400000).length;
+    const signature = JSON.stringify([emails, sentLastDay]);
+    if (signature !== renderedEmails) {
+      renderedEmails = signature;
+      document.getElementById("email-stats").innerHTML = `<div class="status-card"><span>Sent · 24 hours</span><strong>${sentLastDay}</strong></div><div class="status-card waiting"><span>Retrying</span><strong>${emails.filter(email => email.status === "retrying").length}</strong></div><div class="status-card expired"><span>Failed</span><strong>${emails.filter(email => email.status === "failed").length}</strong></div>`;
+      render();
+    }
+    if (emails.some(email => email.status === "retrying")) {
+      refreshTimer = setTimeout(() => refresh().catch(error => { feedback.textContent = error.message; }), 2000);
+    }
+  }
+
+  search.addEventListener("input", render);
+  filters.addEventListener("click", event => {
+    const button = event.target.closest("[data-email-filter]");
+    if (!button) return;
+    filter = button.dataset.emailFilter;
+    filters.querySelector('[aria-pressed="true"]').setAttribute("aria-pressed", "false");
+    button.setAttribute("aria-pressed", "true");
+    render();
+  });
+
+  rows.addEventListener("click", async event => {
+    const button = event.target.closest("[data-retry-email]");
+    if (!button) return;
+    button.disabled = true;
+    try {
+      await api(`/admin/emails/${button.dataset.retryEmail}/retry`, { method: "POST" });
+      feedback.textContent = "Email queued for retry.";
+      await refresh();
+    } catch (error) {
+      feedback.textContent = error.message;
+      button.disabled = false;
+    }
+  });
+
+  retryAll.addEventListener("click", async () => {
+    retryAll.disabled = true;
+    try {
+      const result = await api("/admin/emails/retry-failed", { method: "POST" });
+      feedback.textContent = `${result.queued} email(s) queued for retry.`;
+      await refresh();
+    } catch (error) {
+      feedback.textContent = error.message;
+      retryAll.disabled = false;
+    }
+  });
+
+  await refresh();
+}
+
+async function trashScreen(account) {
+  workspaceScreen(account, "Trash", `
+    <header class="page-head"><div><h1>Trash</h1><p class="intro">Trashed links can be restored before their scheduled deletion.</p></div></header>
+    <p id="trash-feedback" class="subtle field-note" role="status"></p>
+    <section class="card"><div class="table-controls"><div class="table-tools"><select id="trash-workspace" class="workspace-select" aria-label="Filter by workspace"><option value="">All workspaces</option></select><input id="trash-search" type="search" placeholder="Search trashed links" aria-label="Search trashed links"></div></div><div class="table-scroll"><table>
+      <thead><tr><th>Short link</th><th>Destination URL</th><th>Workspace</th><th>Owner</th><th>Trashed on</th><th>Action</th></tr></thead>
+      <tbody id="trash-rows"></tbody>
+    </table></div></section>`);
+  const rows = document.getElementById("trash-rows");
+  const feedback = document.getElementById("trash-feedback");
+  const picker = document.getElementById("trash-workspace");
+  const search = document.getElementById("trash-search");
+  const workspaces = await api("/workspaces");
+  const workspaceNames = new Map(workspaces.map(workspace => [workspace.id, workspace.name]));
+  workspaces.forEach(workspace => picker.add(new Option(workspace.name, workspace.id)));
+  const requested = new URLSearchParams(location.search).get("workspace");
+  if (workspaces.some(workspace => String(workspace.id) === requested)) picker.value = requested;
+  let links = [];
+
+  function render() {
+    const matching = links.filter(link => (!picker.value || link.workspace_id === Number(picker.value)) && `${link.short_url} ${link.original_url} ${link.owner_name}`.toLowerCase().includes(search.value.trim().toLowerCase()));
+    rows.innerHTML = matching.length ? matching.map(link => `<tr>
+      <td>${escapeHtml(location.host + "/s/" + link.short_url)}</td>
+      <td class="link-destination">${escapeHtml(link.original_url)}</td>
+      <td>${escapeHtml(workspaceNames.get(link.workspace_id) || `Workspace ${link.workspace_id}`)}</td>
+      <td>${escapeHtml(link.owner_name)}</td><td>${escapeHtml(localDate(link.trashed_at))}</td>
+      <td><button class="button secondary small" data-restore-link="${link.id}">Restore</button></td>
+    </tr>`).join("") : `<tr><td colspan="6" class="empty">${links.length ? "No matching trashed links." : "Trash is empty."}</td></tr>`;
+  }
+  async function refresh() {
+    links = await api("/links/trash");
+    render();
+  }
+  picker.addEventListener("change", render);
+  search.addEventListener("input", render);
+
+  rows.addEventListener("click", async event => {
+    const button = event.target.closest("[data-restore-link]");
+    if (!button) return;
+    button.disabled = true;
+    try {
+      await api(`/links/${button.dataset.restoreLink}/restore`, { method: "POST" });
+      feedback.textContent = "Link restored.";
+      await refresh();
+    } catch (error) {
+      feedback.textContent = error.message;
+      button.disabled = false;
+    }
+  });
+  await refresh();
+}
+
 async function protectedScreen(path) {
-  const adminPage = ["/admin", "/admin/links", "/admin/workspaces"].includes(path);
+  const adminPage = ["/admin", "/admin/links", "/admin/workspaces", "/admin/email-log"].includes(path);
   try {
     const account = await api("/me");
-    if (adminPage) {
-      if (account.user.role !== "admin") return location.replace("/home");
-      if (path === "/admin/links") await adminLinksScreen(account);
-      else if (path === "/admin/workspaces") await adminWorkspacesScreen(account);
+    const role = account.user.role;
+    const landing = role === "admin" ? "/admin" : role === "viewer" ? "/shared-links/dashboard" : "/workspaces/dashboard";
+    if (path === "/notifications/dashboard") {
+      await notificationsScreen(account);
+    } else if (path === "/reports/dashboard") {
+      await reportsScreen(account);
+    } else if (path === "/trash" && account.user.role !== "viewer") {
+      await trashScreen(account);
+    } else if (adminPage) {
+      if (role !== "admin") return location.replace(landing);
+      if (path === "/admin/links") await linksScreen(account);
+      else if (path === "/admin/workspaces") await workspacesScreen(account);
+      else if (path === "/admin/email-log") await emailsScreen(account);
       else await usersScreen(account);
     } else if (path === "/team/add-user" && ["admin", "coordinator"].includes(account.user.role)) {
       addUserScreen(account);
-    } else if (account.user.role === "admin") {
-      location.replace("/admin");
+    } else if (path === "/workspaces/dashboard" && role !== "viewer") {
+      await workspacesScreen(account);
+    } else if (path === "/links/dashboard" && role !== "viewer") {
+      await linksScreen(account);
+    } else if (path === "/people" && role === "coordinator") {
+      await peopleScreen(account);
+    } else if (path === "/shared-links/dashboard" && role === "viewer") {
+      await sharedLinksScreen(account);
+    } else if (path === "/account") {
+      accountScreen(account);
     } else {
-      homeScreen(account);
+      location.replace(landing);
     }
   } catch (error) {
     if (error.status === 401) {
@@ -922,7 +1505,7 @@ async function protectedScreen(path) {
       location.replace(adminPage ? "/admin/sign-in" : "/sign-in");
       return;
     }
-    authScreen("Couldn’t load workspace", `<h1>Couldn’t load workspace</h1><p class="intro">${escapeHtml(error.message)}</p><a class="button secondary full" href="${path}">Try again</a>`);
+    authScreen("Couldn’t load workspace", `<h1>Couldn’t load workspace</h1><p class="intro">${escapeHtml(error.message)}</p><a class="button secondary full" href="${escapeHtml(path + location.search)}">Try again</a>`);
   }
 }
 
@@ -931,5 +1514,5 @@ if (path === "/admin/sign-in") loginScreen(true);
 else if (path === "/setup") setupScreen();
 else if (path === "/set-password" || path === "/reset-password") passwordScreen(path === "/reset-password");
 else if (path === "/auth/callback") googleCallbackScreen();
-else if (["/admin", "/admin/links", "/admin/workspaces", "/home", "/team/add-user"].includes(path)) protectedScreen(path);
+else if (["/admin", "/admin/links", "/admin/workspaces", "/admin/email-log", "/home", "/account", "/workspaces/dashboard", "/links/dashboard", "/people", "/shared-links/dashboard", "/team/add-user", "/reports/dashboard", "/notifications/dashboard", "/trash"].includes(path)) protectedScreen(path);
 else loginScreen();

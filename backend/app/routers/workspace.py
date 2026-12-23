@@ -1,47 +1,46 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from psycopg2.errors import UniqueViolation
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import models, oauth2, schemas, utils
-from ..database import get_db
+from ..database import commit_or_conflict, first_or_404, get_db
 
 
 router = APIRouter(tags=["workspaces"])
 
 
-def workspaces_for_user(user: models.Employee, db: Session):
-    workspaces = db.query(models.Workspace).filter_by(tenant_id=user.tenant_id)
-    if user.role in (schemas.RoleName.ADMIN, schemas.RoleName.COORDINATOR):
-        return workspaces
-    if user.role == schemas.RoleName.MEMBER:
-        return workspaces.join(models.WorkspaceMember).filter(models.WorkspaceMember.user_id == user.id)
-    raise HTTPException(status_code=403, detail="Workspace access is required")
+def workspaces_for_user(current_user: models.Employee, db: Session):
+    oauth2.check_role(current_user.role, oauth2.WORKSPACE_ROLES, "Workspace access is required")
+    workspace_query = db.query(models.Workspace).filter_by(tenant_id=current_user.tenant_id)
+    if current_user.role == schemas.RoleName.MEMBER:
+        return workspace_query.join(models.WorkspaceMember).filter(models.WorkspaceMember.user_id == current_user.id)
+    return workspace_query
 
 
 @router.get("/workspaces", response_model=list[schemas.WorkspaceOut])
 def get_workspaces(
-    user: models.Employee = Depends(oauth2.get_current_user),
+    current_user: models.Employee = Depends(oauth2.get_current_user),
     db: Session = Depends(get_db),
 ):
-    return (workspaces_for_user(user, db)
+    return (workspaces_for_user(current_user, db)
             .order_by(models.Workspace.name, models.Workspace.id).all())
 
 
 @router.get("/workspaces/{workspace_id}/links", response_model=list[schemas.LinkListItem])
 def get_workspace_links(
     workspace_id: int,
-    user: models.Employee = Depends(oauth2.get_current_user),
+    current_user: models.Employee = Depends(oauth2.get_current_user),
     db: Session = Depends(get_db),
 ):
-    workspace = workspaces_for_user(user, db).filter(models.Workspace.id == workspace_id).first()
-    if workspace is None:
-        raise HTTPException(status_code=404, detail="Workspace not found")
+    workspace = first_or_404(
+        workspaces_for_user(current_user, db).filter(models.Workspace.id == workspace_id),
+        "Workspace not found",
+    )
 
     links = (
         db.query(models.Link, models.Employee.name)
         .join(models.Employee, models.Link.created_by == models.Employee.id)
-        .filter(models.Link.workspace_id == workspace.id)
+        .filter(models.Link.workspace_id == workspace.id, models.Link.trashed_at.is_(None))
         .order_by(models.Link.id.desc()).all()
     )
     return [
@@ -82,50 +81,48 @@ def company_registration(registration: schemas.CompanyRegistration, db: Session 
 
 @router.post("/create/createworkspace", status_code=status.HTTP_201_CREATED, response_model=schemas.WorkspaceOut)
 def create_workspace(
-    workspace: schemas.WorkspaceCreate,
-    user: models.Employee = Depends(oauth2.get_current_user),
+    workspace_data: schemas.WorkspaceCreate,
+    current_user: models.Employee = Depends(oauth2.require_roles(
+        schemas.RoleName.ADMIN, schemas.RoleName.COORDINATOR,
+        detail="Admin or coordinator access is required",
+    )),
     db: Session = Depends(get_db),
 ):
-    if user.role not in (schemas.RoleName.ADMIN, schemas.RoleName.COORDINATOR):
-        raise HTTPException(status_code=403, detail="Admin or coordinator access is required")
-
-    new_workspace = models.Workspace(
-        name=workspace.name.strip(),
-        tenant_id=user.tenant_id,
-        created_by=user.id,
+    workspace = models.Workspace(
+        name=workspace_data.name.strip(),
+        tenant_id=current_user.tenant_id,
+        created_by=current_user.id,
     )
-    db.add(new_workspace)
+    db.add(workspace)
     db.commit()
-    db.refresh(new_workspace)
-    return new_workspace
+    db.refresh(workspace)
+    return workspace
 
 
 @router.post("/workspace/add_member", status_code=status.HTTP_201_CREATED, response_model=schemas.WorkspaceMemberOut)
 def add_workspace_member(
-    member: schemas.WorkspaceMemberCreate,
-    coordinator: models.Employee = Depends(oauth2.get_current_user),
+    member_data: schemas.WorkspaceMemberCreate,
+    current_user: models.Employee = Depends(oauth2.require_roles(
+        schemas.RoleName.COORDINATOR,
+        detail="Coordinator access is required",
+    )),
     db: Session = Depends(get_db),
 ):
-    if coordinator.role != schemas.RoleName.COORDINATOR:
-        raise HTTPException(status_code=403, detail="Coordinator access is required")
+    workspace = first_or_404(
+        db.query(models.Workspace).filter_by(id=member_data.workspace_id, tenant_id=current_user.tenant_id),
+        "Workspace not found",
+    )
+    employee = first_or_404(
+        db.query(models.Employee).filter_by(id=member_data.user_id, tenant_id=current_user.tenant_id),
+        "Employee not found",
+    )
 
-    workspace = db.query(models.Workspace).filter_by(id=member.workspace_id, tenant_id=coordinator.tenant_id).first()
-    if workspace is None:
-        raise HTTPException(status_code=404, detail="Workspace not found")
-
-    employee = db.query(models.Employee).filter_by(id=member.user_id, tenant_id=coordinator.tenant_id).first()
-    if employee is None:
-        raise HTTPException(status_code=404, detail="Employee not found")
-
-    membership = models.WorkspaceMember(workspace_id=workspace.id, user_id=employee.id, added_by=coordinator.id)
-    try:
-        db.add(membership)
-        db.commit()
-    except IntegrityError as error:
-        db.rollback()
-        if isinstance(error.orig, UniqueViolation):
-            raise HTTPException(status_code=409, detail="Employee is already a member of this workspace") from None
-        raise HTTPException(status_code=409, detail="Could not add employee to this workspace") from None
+    membership = models.WorkspaceMember(workspace_id=workspace.id, user_id=employee.id, added_by=current_user.id)
+    db.add(membership)
+    commit_or_conflict(
+        db, "Could not add employee to this workspace",
+        duplicate_detail="Employee is already a member of this workspace",
+    )
 
     db.refresh(membership)
     return membership

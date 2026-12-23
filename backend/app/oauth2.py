@@ -14,11 +14,13 @@ from .database import get_db
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/login", scheme_name="EmployeeLogin")
 admin_oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/admin/login", scheme_name="AdminLogin")
 
-SECRET_KEY = os.getenv("SNIP_SECRET_KEY") or secrets.token_urlsafe(32)
+SECRET_KEY = os.getenv("SNIP_SECRET_KEY")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 PASSWORD_CHANGE_EXPIRE_MINUTES = 10
 PASSWORD_RESET_EXPIRE_MINUTES = 15
+NON_ADMIN_ROLES = (schemas.RoleName.COORDINATOR, schemas.RoleName.MEMBER, schemas.RoleName.VIEWER)
+WORKSPACE_ROLES = (schemas.RoleName.ADMIN, schemas.RoleName.COORDINATOR, schemas.RoleName.MEMBER)
 
 
 def create_access_token(user_id: int, token_version: int, temporary_password_expires_at: datetime | None = None):
@@ -54,6 +56,23 @@ def credentials_exception():
     )
 
 
+def check_role(
+    role: schemas.RoleName,
+    allowed_roles: tuple[schemas.RoleName, ...],
+    detail: str,
+    status_code: int = status.HTTP_403_FORBIDDEN,
+):
+    if role not in allowed_roles:
+        raise HTTPException(status_code=status_code, detail=detail)
+
+
+def get_verified_employee(user_id: int, token_version: int, db: Session, lock_user: bool = False):
+    employee = db.get(models.Employee, user_id, with_for_update=lock_user)
+    if employee is None or employee.token_version != token_version:
+        raise credentials_exception()
+    return employee
+
+
 def get_token_context(token: str, purposes: tuple[str, ...], db: Session, lock_user: bool = False):
     try:
         payload = jwt.decode(
@@ -67,43 +86,49 @@ def get_token_context(token: str, purposes: tuple[str, ...], db: Session, lock_u
     if payload["purpose"] not in purposes:
         raise credentials_exception()
 
-    user = db.get(models.Employee, user_id, with_for_update=lock_user)
-    if user is None or user.token_version != payload["token_version"]:
-        raise credentials_exception()
-    return user, payload
-
-
-def get_token_user(token: str, purpose: str, db: Session):
-    user, _ = get_token_context(token, (purpose), db)
-    return user
+    employee = get_verified_employee(user_id, payload["token_version"], db, lock_user=lock_user)
+    return employee, payload
 
 
 def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
-    user = get_token_user(token, "access",db)
-    if user.status != schemas.UserStatus.ACTIVE:
+    current_user, _ = get_token_context(token, ("access",), db)
+    if current_user.status != schemas.UserStatus.ACTIVE:
         raise credentials_exception()
-    return user
+    return current_user
 
 
-def get_admin_user(token: str = Depends(admin_oauth2_scheme), db: Session = Depends(get_db)):
-    user = get_current_user(token, db)
-    if user.role != schemas.RoleName.ADMIN:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access is required")
-    return user
+def require_roles(
+    *roles: schemas.RoleName,
+    detail: str = "Access is forbidden for this role",
+    token_scheme: OAuth2PasswordBearer = oauth2_scheme,
+):
+    def get_user_with_role(token: str = Depends(token_scheme), db: Session = Depends(get_db)):
+        current_user = get_current_user(token, db)
+        check_role(current_user.role, roles, detail)
+        return current_user
+
+    return get_user_with_role
+
+
+get_admin_user = require_roles(
+    schemas.RoleName.ADMIN,
+    detail="Admin access is required",
+    token_scheme=admin_oauth2_scheme,
+)
 
 
 def get_password_change_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
-    user, payload = get_token_context(token, ("change_password", "password_reset"), db, lock_user=True)
+    current_user, payload = get_token_context(token, ("change_password", "password_reset"), db, lock_user=True)
 
     if payload["purpose"] == "change_password":
-        if user.status != schemas.UserStatus.INACTIVE or user.temporary_password_expires_at is None:
+        if current_user.status != schemas.UserStatus.INACTIVE or current_user.temporary_password_expires_at is None:
             raise credentials_exception()
     elif (
-        user.status != schemas.UserStatus.ACTIVE
-        or user.role == schemas.RoleName.ADMIN
-        or user.password_reset_id is None
-        or user.password_reset_id != payload.get("jti")
+        current_user.status != schemas.UserStatus.ACTIVE
+        or current_user.role == schemas.RoleName.ADMIN
+        or current_user.password_reset_id is None
+        or current_user.password_reset_id != payload.get("jti")
     ):
         raise credentials_exception()
 
-    return user
+    return current_user

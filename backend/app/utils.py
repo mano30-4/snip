@@ -28,16 +28,22 @@ def generate_login_otp():
     return f"{secrets.randbelow(1_000_000):06d}"
 
 
-def send_mailpit_email(email: str, subject: str, body: str):
+def deliver_mailpit_email(email: str, subject: str, body: str, event_id: str | None = None):
     message = EmailMessage()
     message["From"] = "no-reply@snip.local"
     message["To"] = email
     message["Subject"] = subject
+    if event_id:
+        message["Message-ID"] = f"<{event_id}@snip.local>"
     message.set_content(body)
 
+    with smtplib.SMTP("127.0.0.1", 1025, timeout=10) as smtp:
+        smtp.send_message(message)
+
+
+def send_mailpit_email(email: str, subject: str, body: str):
     try:
-        with smtplib.SMTP("127.0.0.1", 1025, timeout=5) as smtp:
-            smtp.send_message(message)
+        deliver_mailpit_email(email, subject, body)
     except (OSError, smtplib.SMTPException):
         logger.warning("Could not deliver a Snip email")
 

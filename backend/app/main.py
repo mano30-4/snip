@@ -7,7 +7,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from . import frontend, oauth2
 from .database import engine
-from .routers import auth, link, user, workspace
+from .routers import auth, email, link, notification, report, user, workspace
 
 
 
@@ -36,6 +36,9 @@ app.include_router(workspace.router)
 app.include_router(auth.router)
 app.include_router(user.router)
 app.include_router(link.router)
+app.include_router(report.router)
+app.include_router(notification.router)
+app.include_router(email.router)
 app.include_router(frontend.router)
 app.mount("/assets", StaticFiles(directory=frontend.FRONTEND_DIR / "assets"), name="assets")
 

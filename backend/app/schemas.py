@@ -1,7 +1,8 @@
-from datetime import datetime
+from datetime import date, datetime
 from enum import Enum
+from typing import Literal
 
-from pydantic import BaseModel, EmailStr, Field, HttpUrl, field_validator
+from pydantic import BaseModel, EmailStr, Field, HttpUrl, computed_field, field_validator, model_validator
 
 
 class RoleName(str, Enum):
@@ -139,3 +140,92 @@ class LinkOut(BaseModel, from_attributes=True):
 class LinkListItem(LinkOut):
     owner_name: str
     clicks: int
+
+
+class TrashedLinkOut(LinkListItem):
+    trashed_at: datetime
+
+
+class LinkAnalytics(BaseModel):
+    top_source: str
+    top_source_clicks: int
+
+
+class LinkEditOut(BaseModel, from_attributes=True):
+    id: int
+    edited_by: int
+    editor_name: str
+    old_url: str
+    new_url: str
+    edited_at: datetime
+
+
+class ReportCreate(BaseModel):
+    workspace_id: int = Field(gt=0)
+    start_date: date
+    end_date: date
+    format: Literal["pdf", "csv"]
+
+    @model_validator(mode="after")
+    def check_dates(self):
+        if self.end_date < self.start_date:
+            raise ValueError("End date must be on or after start date")
+        if self.end_date == date.max:
+            raise ValueError("End date is too far in the future")
+        return self
+
+
+class ReportOut(ReportCreate, from_attributes=True):
+    id: int
+    requested_by: int
+    status: Literal["queued", "running", "ready", "failed"]
+    created_at: datetime
+    expires_at: datetime | None
+
+    @computed_field
+    @property
+    def progress(self) -> int:
+        return {"queued": 0, "running": 10, "ready": 100, "failed": 0}[self.status]
+
+
+class LinkShareCreate(BaseModel):
+    link_id: int = Field(gt=0)
+    viewer_id: int = Field(gt=0)
+    end_date: datetime
+
+
+class NotificationOut(BaseModel, from_attributes=True):
+    id: int
+    event_type: str
+    title: str
+    body: str
+    link: str | None
+    read_at: datetime | None
+    created_at: datetime
+
+
+class NotificationFeed(BaseModel):
+    notifications: list[NotificationOut]
+    unread_count: int
+
+
+class SharedLinkOut(BaseModel):
+    id: int
+    short_url: str
+    original_url: str
+    clicks: int
+    end_date: datetime
+
+
+class EmailLogOut(BaseModel, from_attributes=True):
+    id: int
+    event_id: str
+    recipient: EmailStr
+    template: str
+    priority: int
+    attempt: int
+    status: Literal["sent", "retrying", "failed"]
+    last_response: str | None
+    next_try_at: datetime | None
+    sent_at: datetime | None
+    can_retry: bool
